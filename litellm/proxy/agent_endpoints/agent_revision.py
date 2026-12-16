@@ -1,20 +1,28 @@
 from base64 import b64decode, urlsafe_b64encode
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from hashlib import sha256
+from ipaddress import IPv6Address, ip_address
 from json import dumps
 from math import isfinite
 from os import urandom
 from types import MappingProxyType
 from typing import Final, TypeAlias
+from urllib.parse import urlparse
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import TypeAdapter, ValidationError
 
+import litellm
+from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.litellm_core_utils.url_utils import is_local_host, is_url_destination_allowed_by_host
+from litellm.proxy.a2a.agent_card import normalize_protocol_version
 from litellm.proxy.common_utils import encrypt_decrypt_utils as _enc
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.types.agents import AgentCapabilities, AgentCard, AgentSkill
 
 MAX_PROPOSAL_CONFIG_BYTES: Final[int] = 262_144
 REVISION_ENVELOPE_PREFIX: Final[str] = "v1:acr-gcm:"
@@ -248,3 +256,240 @@ def validate_revision_row(row: RevisionRow) -> Refused | None:
         return None if rf is not None and 0 <= rf < (v or 0) else _bad("invalid rollback.", "restored_from")
     ok_v: Final = v == 0 if row.kind == "legacy_baseline" else (v == 1 if row.kind == "admin_create" else (v or 0) >= 1)
     return None if rf is None and ok_v else _bad(f"invalid {row.kind}.", "version" if rf is None else "restored_from")
+
+
+_V: TypeAlias = Callable[[str], str | None] | None
+_M: TypeAlias = Mapping[str, FrozenJsonValue]
+_S: TypeAlias = ManagedAgentSnapshot
+_UNSET, _STR_LIST, _CARD_TA, _MASKER = object(), TypeAdapter(list[str]), TypeAdapter(AgentCard), SensitiveDataMasker()
+_ENV_PFX, _DEST_LP = ("os.environ/", "oidc/", "aws_kms/"), ("api_base", "base_url", "workspace_url", "cp4d_host")
+FORBIDDEN_PROPOSAL_FIELDS: Final = frozenset(
+    "kill_switch enabled execution_mode identity_managed identity access_group_ids agent_access_groups "
+    "object_permission object_permission_id rpm_limit tpm_limit session_rpm_limit session_tpm_limit "
+    "version spend agent_id created_by updated_by".split()
+)
+_EF: Final = frozenset({"agent_card_params", "litellm_params", "static_headers", "extra_headers"})
+_CARD_EDIT, _CARD_ALL = frozenset({"description", "url", "skills"}), frozenset(AgentCard.__annotations__)
+_LP_STR: Final = frozenset(
+    "model custom_llm_provider api_base api_key api_version base_url client_id client_secret workspace_url scope "
+    "aws_region_name aws_access_key_id aws_secret_access_key aws_session_token aws_role_name vertex_project "
+    "vertex_location vertex_credentials cp4d_host instance_id wxo_agent_id username auth_mode thread_id "
+    "agent_card_path a2a_protocol_version".split()
+)
+_LP_NUM: Final = frozenset(
+    "cost_per_query cost_per_second input_cost_per_second output_cost_per_second input_cost_per_token "
+    "output_cost_per_token input_cost_per_character output_cost_per_character input_cost_per_query "
+    "cache_read_input_token_cost cache_creation_input_token_cost timeout temperature top_p".split()
+)
+_LP_BOOL: Final = frozenset({"drop_params", "stream", "require_trace_id_on_calls_to_agent"})
+_LP_OAUTH: Final = frozenset({"client_id", "client_secret", "workspace_url", "scope"})
+_LX: Final = frozenset("guardrails databricks_oauth extra_headers extra_body custom_inputs".split())
+_LP_ALL: Final = _LP_STR | _LP_NUM | _LP_BOOL | _LX | {"max_tokens", "max_retries"}
+
+
+class _Rej(Exception):
+    def __init__(self, code: str, field: str, msg: str = "Field is not allowed.") -> None:
+        self.refused: Final = Refused(400, code, msg, field=field)
+
+
+def _str(v: object, f: str, base: object = None, *, empty: bool = True, ed: bool = False, sens: bool = True) -> str:
+    try:
+        out: Final = _s(v)
+    except (TypeError, UnicodeError) as exc:
+        raise _Rej("invalid_field", f, "Expected a valid UTF-8 string.") from exc
+    if (not empty and not out.strip()) or out.strip().startswith(_ENV_PFX):
+        raise _Rej("invalid_field", f, "Invalid string or environment reference.")
+    if out != REDACTED_BY_LITELM_STRING:
+        return out
+    can_res: Final = ed and sens
+    if can_res and isinstance(base, str) and base != out:
+        return base
+    raise _Rej("unresolved_redaction_marker", f, "Unresolved redaction marker.")
+
+
+def _strs(v: object, f: str) -> tuple[str, ...]:
+    if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
+        raise _Rej("invalid_field", f, "Expected a list of strings.")
+    return tuple(_str(x, f"{f}[{i}]", empty=False) for i, x in enumerate(_SEQ.validate_python(v)))
+
+
+def _scan(v: object, f: str, base: object, ed: bool, d: int = 0) -> FrozenJsonValue:
+    if d > 64:
+        raise _Rej("invalid_field", f, "Nesting exceeds maximum depth.")
+    if isinstance(v, str):
+        return _str(v, f, base, ed=ed)
+    if isinstance(v, (bool, int, type(None))) or (isinstance(v, float) and isfinite(v)):
+        return v
+    if isinstance(v, Mapping):
+        bm: Final = _MAP.validate_python(base) if isinstance(base, Mapping) else {}
+        out: Final = dict[str, FrozenJsonValue]({str(k): _freeze(x) for k, x in bm.items()} if ed else {})
+        for rk, rv in sorted(_MAP.validate_python(v).items(), key=lambda kv: str(kv[0])):
+            k = _str(rk, f, empty=False)
+            out.pop(k, None) if rv is None else out.__setitem__(k, _scan(rv, f"{f}.{k}", bm.get(k), ed, d + 1))
+        return MappingProxyType(out)
+    if isinstance(v, (list, tuple)):
+        bs, sq = (_SEQ.validate_python(base) if isinstance(base, (list, tuple)) else []), _SEQ.validate_python(v)
+        return tuple(_scan(x, f"{f}[{i}]", bs[i] if i < len(bs) else None, ed, d + 1) for i, x in enumerate(sq))
+    raise _Rej("invalid_field", f, f"Unsupported value type: {type(v).__name__}.")
+
+
+def _merge(raw: object, live: object, f: str, ed: bool, al: frozenset[str] | None, sn: bool) -> Mapping[str, str]:
+    if not isinstance(raw, Mapping):
+        raise _Rej("invalid_field", f, f"{f} must be an object.")
+    lm: Final = _MAP.validate_python(live) if (ed and isinstance(live, Mapping)) else {}
+    out: Final = {str(k): x for k, x in lm.items() if isinstance(x, str)}
+    for rk, v in sorted(_MAP.validate_python(raw).items(), key=lambda kv: str(kv[0])):
+        k = _str(rk, f, empty=False)
+        if al is not None and k not in al:
+            raise _Rej("unknown_field", f"{f}.{k}", f"Unknown field '{k}'.")
+        s_k = sn or _MASKER.is_sensitive_key(k)
+        out.pop(k, None) if v is None else out.__setitem__(k, _str(v, f"{f}.{k}", out.get(k), ed=ed, sens=s_k))
+    return MappingProxyType(out)
+
+
+def _prep_card(raw: object, live: _M | None, ed: bool) -> _M | None:
+    if raw is _UNSET or (raw is None and not ed):
+        return live if raw is _UNSET else None
+    if not isinstance(raw, Mapping) or (ed and not live):
+        raise _Rej("invalid_field", "agent_card_params", "Invalid agent_card_params.")
+    if ed and not raw:
+        raise _Rej("empty_change", "agent_card_params", "Empty agent_card_params.")
+    m, out = _MAP.validate_python(raw), dict[str, object](live if (ed and live) else {})
+    for rk, rv in sorted(m.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(rk, str) or rk not in (_CARD_EDIT if ed else _CARD_ALL):
+            raise _Rej("forbidden_field" if ed and rk in _CARD_ALL else "unknown_field", f"agent_card_params.{rk}")
+        if rk == "supportsAuthenticatedExtendedCard" and rv is not None and type(rv) is not bool:
+            raise _Rej("invalid_field", "agent_card_params.supportsAuthenticatedExtendedCard", "Expected a boolean.")
+        if rk in ("skills", "capabilities") and rv is not None:
+            ak = AgentSkill.__annotations__ if rk == "skills" else AgentCapabilities.__annotations__
+            for item in _SEQ.validate_python(rv) if rk == "skills" and isinstance(rv, list) else (rv,):
+                if isinstance(item, Mapping) and (b := set(_MAP.validate_python(item)) - set(ak)):
+                    raise _Rej("unknown_field", f"agent_card_params.{rk}", f"Unknown field '{next(iter(b))}'.")
+        out.pop(rk, None) if rv is None else out.__setitem__(rk, m[rk])
+    try:
+        _CARD_TA.validate_python(out)
+    except ValidationError as exc:
+        raise _Rej("invalid_field", "agent_card_params", "Invalid agent_card_params.") from exc
+    if isinstance(pv := out.get("protocolVersion"), str) and normalize_protocol_version(pv) is None:
+        raise _Rej("invalid_field", "agent_card_params.protocolVersion", "Unsupported protocolVersion.")
+    return res if isinstance(res := _scan(out, "agent_card_params", None, False), Mapping) else MappingProxyType({})
+
+
+def _prep_lp(raw: object, live: _M | None, ed: bool) -> _M | None:
+    def _val(rk: str, v: object, lv: object, f: str) -> FrozenJsonValue:
+        if rk in _LP_BOOL and type(v) is bool:
+            return v
+        if rk in _LP_STR:
+            return _str(v, f, lv, ed=ed, sens=_MASKER.is_sensitive_key(rk))
+        if rk in _LP_NUM and isinstance(v, (int, float)) and type(v) is not bool:
+            if isfinite(v) and v >= 0:
+                return v
+        elif rk in ("max_tokens", "max_retries") and type(v) is int and v >= 0:
+            return v
+        elif rk == "guardrails":
+            return _strs(v, f)
+        elif rk in ("databricks_oauth", "extra_headers"):
+            return _merge(v, lv, f, ed, _LP_OAUTH if rk == "databricks_oauth" else None, rk == "extra_headers")
+        elif rk in ("extra_body", "custom_inputs") and isinstance(v, Mapping):
+            return _scan(_MAP.validate_python(v), f, lv, ed)
+        raise _Rej("invalid_field", f, f"Invalid {rk}.")
+
+    if raw in (_UNSET, None):
+        return live if raw is _UNSET else None
+    if not isinstance(raw, Mapping):
+        raise _Rej("invalid_field", "litellm_params", "litellm_params must be an object.")
+    out: Final = dict[str, FrozenJsonValue](dict(live) if (ed and live) else {})
+    for rk, v in sorted(_MAP.validate_python(raw).items(), key=lambda kv: str(kv[0])):
+        f = f"litellm_params.{rk}"
+        if not isinstance(rk, str) or rk not in _LP_ALL:
+            raise _Rej("forbidden_field" if rk in ("identity", "make_public", "is_public") else "unknown_field", f)
+        out.pop(rk, None) if v is None else out.__setitem__(rk, _val(rk, v, live.get(rk) if live else None, f))
+    return MappingProxyType(out)
+
+
+def _carries(cur: _M, prev: _M, raw: object, hdr: bool = False) -> bool:
+    rm: Final = _MAP.validate_python(raw) if isinstance(raw, Mapping) else {}
+    return any(
+        _carries(v, pv, rm.get(k, _UNSET), hdr or k == "extra_headers")
+        if isinstance(v, Mapping) and isinstance(pv := prev[k], Mapping)
+        else (rm.get(k, _UNSET) in (_UNSET, REDACTED_BY_LITELM_STRING) and (hdr or _MASKER.is_sensitive_key(k)))
+        for k, v in cur.items()
+        if k in prev
+    )
+
+
+def _check_dests(s: _S, lv: _S | None, m: Mapping[object, object], val: _V) -> None:
+    def _d(x: _S) -> Mapping[str, str]:
+        lp, cp = x.litellm_params or {}, x.agent_card_params or {}
+        ps: Final = [(f"litellm_params.{k}", lp.get(k)) for k in _DEST_LP] + [("agent_card_params.url", cp.get("url"))]
+        if isinstance(oa := lp.get("databricks_oauth"), Mapping):
+            ps.append(("litellm_params.databricks_oauth.workspace_url", oa.get("workspace_url")))
+        return MappingProxyType({k: v for k, v in ps if isinstance(v, str)})
+
+    def _orig(u: str) -> tuple[str, str, int] | None:
+        try:
+            p, port = urlparse(u), urlparse(u).port
+        except ValueError:
+            return None
+        if p.scheme in ("http", "https") and p.hostname and (p.username, p.password) == (None, None):
+            return (p.scheme.lower(), p.hostname.lower().rstrip("."), port or (443 if p.scheme == "https" else 80))
+        return None
+
+    old_d: Final[Mapping[str, str]] = _d(lv) if lv is not None else MappingProxyType({})
+    old_o, rh = {_orig(u) for u in old_d.values()}, getattr(litellm, "user_url_allowed_hosts", None)
+    hosts: Final = _STR_LIST.validate_python(rh) if isinstance(rh, (list, tuple)) else []
+    lsh, llp = (lv.static_headers, lv.litellm_params) if lv is not None else (None, None)
+    inh: Final = lv is not None and (
+        bool(s.extra_headers and "extra_headers" not in m)
+        or bool(s.static_headers and lsh and _carries(s.static_headers, lsh, m.get("static_headers", _UNSET), True))
+        or bool(s.litellm_params and llp and _carries(s.litellm_params, llp, m.get("litellm_params", _UNSET)))
+    )
+    for f, url in _d(s).items():
+        if url != (old_url := old_d.get(f)):
+            if (orig := _orig(url)) is None:
+                raise _Rej("invalid_destination", f, "Invalid http(s) URL.")
+            if getattr(litellm, "user_url_validation", True) and not is_url_destination_allowed_by_host(url, hosts):
+                if is_local_host(orig[1]):
+                    raise _Rej("invalid_destination", f, "Destination host is not allowed.")
+                try:
+                    ip = ip_address(orig[1])
+                    eff = (ip.ipv4_mapped or ip) if isinstance(ip, IPv6Address) else ip
+                    if not eff.is_global or eff.is_multicast or str(eff) == "168.63.129.16":
+                        raise _Rej("invalid_destination", f, "Destination address is not allowed.")
+                except ValueError:
+                    pass
+            if val is not None and (err := val(url)) is not None:
+                raise _Rej("invalid_destination", f, err)
+            if inh and ((orig != _orig(old_url)) if old_url is not None else (bool(old_o) and orig not in old_o)):
+                raise _Rej("destination_incompatible", f, "Incompatible destination for inherited secrets.")
+
+
+def _prepare(raw: object, live: _S | None, val: _V) -> _S | Refused:
+    try:
+        ed: Final = live is not None
+        if not isinstance(raw, Mapping) or not (m := _MAP.validate_python(raw)):
+            raise _Rej("empty_change" if isinstance(raw, Mapping) else "invalid_change", "change", "Invalid change.")
+        forb: Final = FORBIDDEN_PROPOSAL_FIELDS | {"agent_name"} if ed else FORBIDDEN_PROPOSAL_FIELDS
+        for k in sorted(m, key=str):
+            if not isinstance(k, str) or k not in (_EF if ed else _EF | {"agent_name"}):
+                raise _Rej("forbidden_field" if k in forb else "unknown_field", k if isinstance(k, str) else "change")
+        base: Final = live if ed else ManagedAgentSnapshot(_str(m.get("agent_name"), "agent_name", empty=False))
+        card: Final = _prep_card(m.get("agent_card_params", _UNSET), live.agent_card_params if ed else None, ed)
+        lp: Final = _prep_lp(m.get("litellm_params", _UNSET), live.litellm_params if ed else None, ed)
+        sr, er = m.get("static_headers", _UNSET), m.get("extra_headers", _UNSET)
+        lsh, leh = (live.static_headers, live.extra_headers) if ed else (None, None)
+        sh: Final = lsh if sr is _UNSET else (None if sr is None else _merge(sr, lsh, "static_headers", ed, None, True))
+        eh: Final = leh if er is _UNSET else (None if er is None else _strs(er, "extra_headers"))
+        snap: Final = replace(base, agent_card_params=card, litellm_params=lp, static_headers=sh, extra_headers=eh)
+        _check_dests(snap, live, m, val)
+        return se if (se := check_proposal_size(snap)) is not None else snap
+    except _Rej as exc:
+        return exc.refused
+
+
+def prepare_create(intent: Mapping[str, object], *, destination_validator: _V = None) -> _S | Refused:
+    return _prepare(intent, None, destination_validator)
+
+
+def prepare_edit(live_snapshot: _S, intent: Mapping[str, object], *, destination_validator: _V = None) -> _S | Refused:
+    return _prepare(intent, live_snapshot, destination_validator)

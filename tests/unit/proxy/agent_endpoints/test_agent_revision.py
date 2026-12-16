@@ -10,9 +10,12 @@ from datetime import datetime, timezone
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import litellm
+from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints import agent_revision as rev
 from litellm.proxy.agent_endpoints.agent_revision import (
     FIPS_REVISION_ENVELOPE_PREFIX,
+    FORBIDDEN_PROPOSAL_FIELDS,
     MAX_PROPOSAL_CONFIG_BYTES,
     REVISION_ENVELOPE_PREFIX,
     HistoryKeyUnavailable,
@@ -24,6 +27,8 @@ from litellm.proxy.agent_endpoints.agent_revision import (
     check_proposal_size,
     decrypt_snapshot,
     encrypt_snapshot,
+    prepare_create,
+    prepare_edit,
     validate_revision_row,
 )
 
@@ -534,3 +539,350 @@ def test_decrypt_snapshot_maps_excessively_nested_json_to_unreadable_revision() 
         decrypt_snapshot(env, signing_key=key)
     assert exc.value.http_status == 409
     assert exc.value.code == "unreadable_version"
+
+
+def _valid_card(url: str = "https://agent.example.com/a2a") -> dict[str, object]:
+    return {
+        "name": "Agent One",
+        "description": "Helpful agent",
+        "url": url,
+        "version": "1.0.0",
+        "protocolVersion": "0.3.0",
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "capabilities": {"streaming": True},
+        "skills": [{"id": "s1", "name": "Search", "description": "Find docs", "tags": ["docs"]}],
+    }
+
+
+def _live_snapshot(
+    *,
+    card: dict[str, object] | None = None,
+    litellm_params: dict[str, object] | None = None,
+    static_headers: dict[str, str] | None = None,
+    extra_headers: tuple[str, ...] | None = None,
+) -> ManagedAgentSnapshot:
+    return ManagedAgentSnapshot(
+        agent_name="agent-one",
+        agent_card_params=card,
+        litellm_params=litellm_params,
+        static_headers=static_headers,
+        extra_headers=extra_headers,
+        kill_switch={"enabled": False},
+        enabled=True,
+        execution_mode="autonomous",
+        tpm_limit=1000,
+        rpm_limit=50,
+        session_tpm_limit=500,
+        session_rpm_limit=25,
+    )
+
+
+def test_prepare_create_normalizes_and_deep_copies_inputs() -> None:
+    card = _valid_card()
+    params: dict[str, object] = {
+        "model": "gpt-4o",
+        "api_base": "https://api.example.com/v1",
+        "api_key": "fake-api-key-val",
+        "cost_per_query": 0,
+        "input_cost_per_token": 0.00025,
+        "max_tokens": 0,
+        "max_retries": 0,
+        "drop_params": True,
+        "guardrails": [],
+        "databricks_oauth": {
+            "client_id": "cid",
+            "client_secret": "fake-oauth-val",
+            "workspace_url": "https://ws.example.com",
+        },
+        "extra_headers": {"X-Custom": "fake-hdr-val"},
+        "extra_body": {"nested": [1, {"k": "v"}]},
+    }
+    headers = {"X-Static": "fake-static-val"}
+    forwarded = ["X-Tenant-Id"]
+    intent: dict[str, object] = {
+        "agent_name": "agent-one",
+        "agent_card_params": card,
+        "litellm_params": params,
+        "static_headers": headers,
+        "extra_headers": forwarded,
+    }
+    res = prepare_create(intent)
+    assert isinstance(res, ManagedAgentSnapshot)
+    card["description"] = "mutated"
+    params["model"] = "mutated"
+    headers["X-Static"] = "mutated"
+    forwarded.append("X-Injected")
+    assert res.agent_name == "agent-one"
+    assert res.agent_card_params is not None and res.agent_card_params["description"] == "Helpful agent"
+    assert res.litellm_params is not None
+    assert res.litellm_params["model"] == "gpt-4o"
+    assert res.litellm_params["cost_per_query"] == 0
+    assert res.litellm_params["input_cost_per_token"] == pytest.approx(0.00025)
+    assert res.litellm_params["max_tokens"] == 0
+    assert res.litellm_params["guardrails"] == ()
+    assert res.static_headers == {"X-Static": "fake-static-val"}
+    assert res.extra_headers == ("X-Tenant-Id",)
+
+
+@pytest.mark.parametrize("field_name", sorted(FORBIDDEN_PROPOSAL_FIELDS))
+def test_prepare_create_and_edit_reject_all_18_forbidden_fields(field_name: str) -> None:
+    create_res = prepare_create({"agent_name": "a1", field_name: "bad"})
+    assert isinstance(create_res, Refused)
+    assert create_res.http_status == 400
+    assert create_res.code == "forbidden_field"
+    assert create_res.field == field_name
+
+    edit_res = prepare_edit(_live_snapshot(card=_valid_card()), {field_name: "bad"})
+    assert isinstance(edit_res, Refused)
+    assert edit_res.http_status == 400
+    assert edit_res.code == "forbidden_field"
+    assert edit_res.field == field_name
+
+
+def test_prepare_edit_rejects_agent_name_as_forbidden_field() -> None:
+    res = prepare_edit(_live_snapshot(card=_valid_card()), {"agent_name": "renamed"})
+    assert isinstance(res, Refused)
+    assert res.http_status == 400
+    assert res.code == "forbidden_field"
+    assert res.field == "agent_name"
+
+
+@pytest.mark.parametrize("legacy_field", ["identity", "make_public", "is_public"])
+def test_prepare_rejects_forbidden_litellm_params_fields(legacy_field: str) -> None:
+    res = prepare_create({"agent_name": "a1", "litellm_params": {legacy_field: "x"}})
+    assert isinstance(res, Refused)
+    assert res.http_status == 400
+    assert res.code == "forbidden_field"
+    assert res.field == f"litellm_params.{legacy_field}"
+
+
+@pytest.mark.parametrize(
+    ("intent", "expected_field"),
+    [
+        ({"agent_name": "a1", "bogus": 1}, "bogus"),
+        ({"agent_name": "a1", "litellm_params": {"bogus_param": 1}}, "litellm_params.bogus_param"),
+        (
+            {"agent_name": "a1", "litellm_params": {"databricks_oauth": {"bogus": "1"}}},
+            "litellm_params.databricks_oauth.bogus",
+        ),
+        (
+            {"agent_name": "a1", "agent_card_params": {**_valid_card(), "bogus_card": 1}},
+            "agent_card_params.bogus_card",
+        ),
+        (
+            {
+                "agent_name": "a1",
+                "agent_card_params": {
+                    **_valid_card(),
+                    "skills": [{"id": "s1", "name": "n", "description": "d", "tags": [], "bogus": 1}],
+                },
+            },
+            "agent_card_params.skills",
+        ),
+        (
+            {
+                "agent_name": "a1",
+                "agent_card_params": {**_valid_card(), "capabilities": {"streaming": True, "bogus": 1}},
+            },
+            "agent_card_params.capabilities",
+        ),
+    ],
+)
+def test_prepare_rejects_unknown_fields_at_every_level(intent: dict[str, object], expected_field: str) -> None:
+    res = prepare_create(intent)
+    assert isinstance(res, Refused)
+    assert res.http_status == 400
+    assert res.code == "unknown_field"
+    assert res.field == expected_field
+
+
+@pytest.mark.parametrize("prefix", ["os.environ/SECRET", "oidc/provider", "aws_kms/key-1"])
+def test_prepare_rejects_environment_references(prefix: str) -> None:
+    for intent in (
+        {"agent_name": prefix},
+        {"agent_name": "a1", "litellm_params": {"api_key": prefix}},
+        {"agent_name": "a1", "static_headers": {"X-Auth": prefix}},
+        {"agent_name": "a1", "extra_headers": [prefix]},
+        {"agent_name": "a1", "litellm_params": {"extra_body": {"deep": [prefix]}}},
+    ):
+        res = prepare_create(intent)
+        assert isinstance(res, Refused)
+        assert res.http_status == 400
+        assert res.code == "invalid_field"
+
+
+def test_prepare_rejects_empty_change_missing_name_and_cardless_edit() -> None:
+    assert isinstance(r1 := prepare_create({}), Refused) and r1.code == "empty_change"
+    assert isinstance(r2 := prepare_edit(_live_snapshot(), {}), Refused) and r2.code == "empty_change"
+    assert isinstance(r3 := prepare_create({"litellm_params": {"model": "m"}}), Refused) and r3.code == "invalid_field"
+    assert isinstance(r4 := prepare_create({"agent_name": "   "}), Refused) and r4.code == "invalid_field"
+    assert (
+        isinstance(
+            r5 := prepare_edit(_live_snapshot(card=None), {"agent_card_params": {"description": "new"}}), Refused
+        )
+        and r5.code == "invalid_field"
+    )
+    assert (
+        isinstance(r6 := prepare_edit(_live_snapshot(card=_valid_card()), {"agent_card_params": {}}), Refused)
+        and r6.code == "empty_change"
+    )
+    assert (
+        isinstance(
+            r7 := prepare_edit(_live_snapshot(card=_valid_card()), {"agent_card_params": {"name": "New Name"}}),
+            Refused,
+        )
+        and r7.code == "forbidden_field"
+    )
+
+
+def test_prepare_edit_preserves_unset_hidden_headers_and_clears_explicit_null() -> None:
+    live = _live_snapshot(
+        card=_valid_card(),
+        litellm_params={
+            "model": "gpt-4o",
+            "api_key": "fake-secret-live",
+            "timeout": 30,
+            "extra_body": {"a": 1, "b": 2},
+        },
+        static_headers={"X-Hidden": "fake-hidden-val", "X-Keep": "v1"},
+        extra_headers=("X-Fwd-1",),
+    )
+    res = prepare_edit(
+        live,
+        {
+            "agent_card_params": {"description": "Updated desc", "skills": []},
+            "litellm_params": {"timeout": 0, "cost_per_query": 0.0, "extra_body": {"a": None, "c": ""}},
+            "static_headers": {"X-Keep": None, "X-Added": "v2"},
+        },
+    )
+    assert isinstance(res, ManagedAgentSnapshot)
+    assert res.agent_name == "agent-one"
+    assert res.enabled is True and res.tpm_limit == 1000 and res.kill_switch == {"enabled": False}
+    assert res.agent_card_params is not None
+    assert res.agent_card_params["description"] == "Updated desc"
+    assert res.agent_card_params["skills"] == ()
+    assert res.litellm_params is not None
+    assert res.litellm_params["api_key"] == "fake-secret-live"
+    assert res.litellm_params["timeout"] == 0
+    assert res.litellm_params["cost_per_query"] == 0.0
+    assert res.litellm_params["extra_body"] == {"b": 2, "c": ""}
+    assert res.static_headers == {"X-Hidden": "fake-hidden-val", "X-Added": "v2"}
+    assert res.extra_headers == ("X-Fwd-1",)
+
+
+def test_prepare_redaction_marker_resolution_and_rejection() -> None:
+    live = _live_snapshot(
+        card=_valid_card(),
+        litellm_params={"model": "gpt-4o", "api_key": "fake-live-key", "extra_headers": {"X-Auth": "fake-hdr-live"}},
+        static_headers={"X-Static": "fake-static-live"},
+    )
+    ok = prepare_edit(
+        live,
+        {
+            "litellm_params": {
+                "api_key": REDACTED_BY_LITELM_STRING,
+                "extra_headers": {"X-Auth": REDACTED_BY_LITELM_STRING},
+            },
+            "static_headers": {"X-Static": REDACTED_BY_LITELM_STRING},
+        },
+    )
+    assert isinstance(ok, ManagedAgentSnapshot)
+    assert ok.litellm_params is not None and ok.litellm_params["api_key"] == "fake-live-key"
+    assert ok.litellm_params["extra_headers"] == {"X-Auth": "fake-hdr-live"}
+    assert ok.static_headers == {"X-Static": "fake-static-live"}
+
+    for bad_res in (
+        prepare_create({"agent_name": "a1", "litellm_params": {"api_key": REDACTED_BY_LITELM_STRING}}),
+        prepare_edit(live, {"litellm_params": {"model": REDACTED_BY_LITELM_STRING}}),
+        prepare_edit(live, {"static_headers": {"X-Missing": REDACTED_BY_LITELM_STRING}}),
+        prepare_edit(
+            _live_snapshot(static_headers={"X-S": REDACTED_BY_LITELM_STRING}),
+            {"static_headers": {"X-S": REDACTED_BY_LITELM_STRING}},
+        ),
+    ):
+        assert isinstance(bad_res, Refused)
+        assert bad_res.http_status == 400
+        assert bad_res.code == "unresolved_redaction_marker"
+
+
+@pytest.mark.parametrize(
+    "target_bytes", [MAX_PROPOSAL_CONFIG_BYTES - 1, MAX_PROPOSAL_CONFIG_BYTES, MAX_PROPOSAL_CONFIG_BYTES + 1]
+)
+def test_prepare_create_and_edit_enforce_exact_262144_byte_cap(target_bytes: int) -> None:
+    empty_len = len(canonical_json_bytes(ManagedAgentSnapshot(agent_name="cap", litellm_params={"model": ""})))
+    payload = "a" * (target_bytes - empty_len)
+    c_res = prepare_create({"agent_name": "cap", "litellm_params": {"model": payload}})
+    e_res = prepare_edit(ManagedAgentSnapshot(agent_name="cap"), {"litellm_params": {"model": payload}})
+    if target_bytes <= MAX_PROPOSAL_CONFIG_BYTES:
+        assert isinstance(c_res, ManagedAgentSnapshot) and len(canonical_json_bytes(c_res)) == target_bytes
+        assert isinstance(e_res, ManagedAgentSnapshot) and len(canonical_json_bytes(e_res)) == target_bytes
+    else:
+        assert isinstance(c_res, Refused) and c_res.http_status == 413 and c_res.code == "config_too_large"
+        assert isinstance(e_res, Refused) and e_res.http_status == 413 and e_res.code == "config_too_large"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://example.com/a",
+        "https://" + "u" + ":" + "p" + "@example.com/a",
+        "http://localhost:8080/a",
+        "http://127.0.0.1/a",
+        "http://10.0.0.1/a",
+        "http://169.254.169.254/latest",
+        "http://168.63.129.16/metadata",
+        "http://[::ffff:127.0.0.1]/a",
+        "http://224.0.0.1/a",
+    ],
+)
+def test_prepare_enforces_destination_policy_on_new_and_changed_urls(bad_url: str) -> None:
+    res = prepare_create({"agent_name": "a1", "litellm_params": {"api_base": bad_url}})
+    assert isinstance(res, Refused)
+    assert res.http_status == 400
+    assert res.code == "invalid_destination"
+
+
+def test_prepare_edit_destination_policy_and_inherited_secret_origin_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    private_live = _live_snapshot(
+        card=_valid_card(url="http://10.0.0.5/a2a"),
+        litellm_params={"api_base": "http://10.0.0.5/v1", "api_key": "fake-live-key"},
+        static_headers={"X-Secret": "fake-static-key"},
+        extra_headers=("X-Forwarded-Auth",),
+    )
+    unchanged_ok = prepare_edit(private_live, {"agent_card_params": {"description": "Keep private dest"}})
+    assert isinstance(unchanged_ok, ManagedAgentSnapshot)
+
+    live_pub = _live_snapshot(
+        card=_valid_card(url="https://a.example.com/v1"),
+        litellm_params={"api_base": "https://a.example.com/v1", "api_key": "fake-live-key"},
+        static_headers={"X-Secret": "fake-static-key"},
+        extra_headers=("X-Forwarded-Auth",),
+    )
+    same_origin_ok = prepare_edit(live_pub, {"litellm_params": {"api_base": "https://a.example.com/v2"}})
+    assert isinstance(same_origin_ok, ManagedAgentSnapshot)
+
+    cross_origin_refused = prepare_edit(live_pub, {"litellm_params": {"api_base": "https://b.example.com/v1"}})
+    assert isinstance(cross_origin_refused, Refused)
+    assert cross_origin_refused.http_status == 400
+    assert cross_origin_refused.code == "destination_incompatible"
+
+    rotated_ok = prepare_edit(
+        live_pub,
+        {
+            "litellm_params": {"api_base": "https://b.example.com/v1", "api_key": "fake-new-key"},
+            "static_headers": {"X-Secret": "fake-new-static"},
+            "extra_headers": None,
+        },
+    )
+    assert isinstance(rotated_ok, ManagedAgentSnapshot)
+
+    custom_refused = prepare_create(
+        {"agent_name": "a1", "litellm_params": {"api_base": "https://blocked.example.com"}},
+        destination_validator=lambda u: "blocked by policy" if "blocked" in u else None,
+    )
+    assert isinstance(custom_refused, Refused) and custom_refused.code == "invalid_destination"
+
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["localhost"], raising=False)
+    allowed_ok = prepare_create({"agent_name": "a1", "litellm_params": {"api_base": "http://localhost:9000"}})
+    assert isinstance(allowed_ok, ManagedAgentSnapshot)
